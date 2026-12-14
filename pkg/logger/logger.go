@@ -13,27 +13,33 @@ import (
 )
 
 var (
-	defaultLogLevel      = logrus.DebugLevel
+	defaultLogLevel      = logrus.InfoLevel
 	defaultLogPath       = "ticheck.log"
 	defaultLogTimeFormat = "2006/01/02 15:04:05.000"
 )
 
-// GetLevel Func
+// GetLevel maps a level name to a logrus level. An empty or unknown name falls
+// back to info: the fallback used to be debug, which is how a single dr-check run
+// could dump whole PD payloads into the log file (one field report had a 367 MB
+// ticheck.log). Pass -L debug to get the payload dumps back.
 func GetLevel(level string) (a logrus.Level) {
-	if strings.EqualFold(level, "info") {
-		return logrus.InfoLevel
-	} else if strings.EqualFold(level, "error") {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "debug":
+		return logrus.DebugLevel
+	case "warn", "warning":
+		return logrus.WarnLevel
+	case "error":
 		return logrus.ErrorLevel
-	} else if strings.EqualFold(level, "fatal") {
+	case "fatal":
 		return logrus.FatalLevel
 	}
-	return logrus.DebugLevel
+	return defaultLogLevel
 }
 
 // InitLogger Func
 func InitLogger(level string, logPath string, Log config.Log) {
 	if level == "" && Log.Level == "" {
-		level = "debug"
+		level = "info"
 	} else if level == "" {
 		level = Log.Level
 	}

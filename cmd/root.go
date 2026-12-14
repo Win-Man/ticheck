@@ -7,7 +7,7 @@ import (
 
 var rootCmd *cobra.Command
 
-//sql-diff flags
+// sql-diff flags
 var configPath string
 var logLevel string
 var logPath string
@@ -32,6 +32,9 @@ func init() {
 		Use:   "ticheck",
 		Short: "ticheck command tool",
 		Long:  `A command tool for TiDB check`,
+		// A failing check is reported as a one line error; dumping the whole
+		// usage block afterwards hides it. -h still prints the usage.
+		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			service.GetAppVersion(version)
 

@@ -1,7 +1,7 @@
 result-file-path = "./dev/result.txt"
 
 [log]
-log-level = "Debug"
+log-level = "Info"
 log-path = "./dev/ticheck.log"
 
 [db-config]

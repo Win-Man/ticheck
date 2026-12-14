@@ -166,7 +166,7 @@ go install github.com/Win-Man/ticheck@latest
 #### 配置文件（`config/drcheck_config.toml`）
 ```toml
 [log]
-log-level = "Debug"
+log-level = "Info"
 log-path = "./dev/ticheck.log"
 
 [dr-config]
@@ -183,6 +183,32 @@ pd-address = "127.0.0.1:2379"   # 任一可用的 PD 地址（HTTP，端口默�
 # 同时调整日志级别
 ./ticheck dr-check --config=./config/drcheck_config.toml --log-level=info
 ```
+
+#### 常见问题
+
+**Role 列是空的，stderr 提示 `placement rules feature is disabled`**
+
+PD 的 `GET /pd/api/v1/config/rules` 在 `enable-placement-rules = false` 时固定返回
+HTTP **412**（body 为 `"placement rules feature is disabled"`）。此时无法按 placement
+rule 推导 Role，`Role` 列会留空，其余信息（label 列、Region/Leader 数、复制模式、
+运行时状态、PD 成员）照常输出。
+
+`dr-auto-sync` 依赖 placement rules 把 primary / DR 副本钉到各自中心，所以要跑完整的
+dr-check，需要：
+
+```bash
+pd-ctl config set enable-placement-rules true
+```
+
+**输出里 `replication-mode` 是 `majority` 而不是 `dr-auto-sync`**
+
+说明集群没有开启同城两中心自适应同步模式，此时 `Primary label`、`DR_AUTO_SYNC State`、
+`wait-store-timeout` 都不具参考意义，输出会额外打印一条 NOTE 提示。
+
+**日志文件涨得很快（几百 MB）**
+
+日志级别默认是 `info`；`[log].log-level` 或 `-L debug` 会打开 DEBUG 级别，每次运行都会
+把 PD 的整份 `/config`、`/stores` 响应写进日志。排查问题时再临时打开，或配合 logrotate。
 
 ## 配置文件使用
 

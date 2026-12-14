@@ -13,12 +13,14 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Win-Man/ticheck/config"
 	"github.com/Win-Man/ticheck/pkg"
@@ -58,12 +60,10 @@ func newDRCheckCmd() *cobra.Command {
 			}
 			logger.InitLogger(logLevel, logPath, cfg.Log)
 			log.Info("Welcome to dr-check")
-			log.Debug(fmt.Sprintf("Flags:%+v", cmd.Flags()))
-			log.Debug(fmt.Sprintf("arguments:%s", strings.Join(args, ",")))
+			log.Debugf("Flags:%+v", cmd.Flags())
+			log.Debugf("arguments:%s", strings.Join(args, ","))
 
-			executeDRCheck(cfg)
-
-			return nil
+			return executeDRCheck(cfg)
 		},
 	}
 	cmd.Flags().StringVarP(&configPath, "config", "C", "", "config file path")
@@ -73,71 +73,43 @@ func newDRCheckCmd() *cobra.Command {
 	return cmd
 }
 
-func executeDRCheck(cfg config.DRCheckConfig) {
-	// prepare table
-	var drInfoTable = table.Table{}
-	extraHeader := []string{"Instance", "Role", "Region_count", "Leader_count"}
+func executeDRCheck(cfg config.DRCheckConfig) error {
+	pdAddr := cfg.DRCfg.PDAddr
 
 	// get location labels info
-	cfgResp, err := http.Get(fmt.Sprintf("http://%s%s", cfg.DRCfg.PDAddr, PDAPI_CONFIG))
-	if err != nil {
-		log.Error(fmt.Sprintf("Http GET request %s failed. Error:%v", fmt.Sprintf("http://%s%s", cfg.DRCfg.PDAddr, PDAPI_CONFIG), err))
-		os.Exit(1)
-	}
-	defer cfgResp.Body.Close()
-	cfgBody, err := io.ReadAll(cfgResp.Body)
-	if err != nil {
-		log.Error(fmt.Sprintf("io.ReadAll error:%v", err))
-		os.Exit(1)
-	}
 	cfgInfo := pkg.Config{}
-	if cfgResp.StatusCode == http.StatusOK {
-		err = json.Unmarshal([]byte(string(cfgBody)), &cfgInfo)
-		if err != nil {
-			log.Error(fmt.Sprintf("json unmarshal failed. Error :%v", err))
-			os.Exit(1)
-		}
-		log.Debug(fmt.Sprintf("Get config:%v", cfgInfo))
-		//log.Debug(fmt.Sprintf("Get location labels:%s", strings.Join(cfgInfo.Replication.LocationLabels, ",")))
-	} else {
-		log.Error(fmt.Sprintf("Http get response code get %d , not %d", cfgResp.StatusCode, http.StatusOK))
-		os.Exit(1)
+	if err := pdGetJSON(pdAddr, PDAPI_CONFIG, &cfgInfo); err != nil {
+		return fmt.Errorf("read PD config: %w", err)
 	}
+	log.Debugf("Get config:%v", cfgInfo)
+
 	// get placement rules
-	rulesResp, err := http.Get(fmt.Sprintf("http://%s%s", cfg.DRCfg.PDAddr, PDAPI_PLACEMENTRULES))
-	if err != nil {
-		log.Error(fmt.Sprintf("Http GET request %s failed. Error:%v", fmt.Sprintf("http://%s%s", cfg.DRCfg.PDAddr, PDAPI_PLACEMENTRULES), err))
-		os.Exit(1)
-	}
-	defer rulesResp.Body.Close()
-	rulesBody, err := io.ReadAll(rulesResp.Body)
-	if err != nil {
-		log.Error(fmt.Sprintf("io.ReadAll error:%v", err))
-		os.Exit(1)
-	}
-	rulesInfo := []pkg.Rule{}
-	if rulesResp.StatusCode == http.StatusOK {
-		err = json.Unmarshal([]byte(string(rulesBody)), &rulesInfo)
-		if err != nil {
-			log.Error(fmt.Sprintf("json unmarshal failed. Error :%v", err))
-			os.Exit(1)
-		}
-		//log.Debug(fmt.Sprintf("Get rules count:%d", len(rulesInfo)))
-		log.Debug(fmt.Sprintf("Get placement rules:%v", rulesInfo))
-	} else {
-		log.Error(fmt.Sprintf("Http get response code get %d, not %d", rulesResp.StatusCode, http.StatusOK))
-		os.Exit(1)
+	// The rules only feed the Role column of the store table, so a cluster that
+	// does not expose them still gets a full report: PD answers 412 on this
+	// endpoint whenever enable-placement-rules is false.
+	rulesInfo, err := fetchPlacementRules(pdAddr)
+	switch {
+	case errors.Is(err, errPlacementDisabled):
+		warnf("PD has placement rules disabled (enable-placement-rules = false), " +
+			"so the Role column stays empty. dr-auto-sync needs placement rules to " +
+			"pin primary and DR replicas to their data centers.")
+	case err != nil:
+		warnf("cannot read placement rules (%v), the Role column stays empty", err)
+	default:
+		log.Debugf("Get placement rules:%v", rulesInfo)
 	}
 
 	// prepare table header
+	extraHeader := []string{"Instance", "Role", "Region_count", "Leader_count"}
+	var drInfoTable = table.Table{}
 	locationLabels := cfgInfo.Replication.LocationLabels
 	if len(locationLabels) == 0 {
 		// dr-auto-sync cannot tell the two data centers apart without
 		// location-labels, and the table loses its zone columns. Report it
 		// instead of silently printing a label-less table.
-		fmt.Fprintln(os.Stderr, "WARNING: [replication].location-labels is empty in the PD config. "+
-			"dr-auto-sync needs it (usually \"zone,host\") to group stores by data center, "+
-			"so the store table below has no label columns.")
+		warnf("[replication].location-labels is empty in the PD config. " +
+			"dr-auto-sync needs it (usually \"zone,host\") to group stores by data " +
+			"center, so the store table below has no label columns.")
 	}
 	header := table.Row{}
 	for _, val := range locationLabels {
@@ -151,31 +123,11 @@ func executeDRCheck(cfg config.DRCheckConfig) {
 	// prepare table rows
 
 	// get stores info
-	storeResp, err := http.Get(fmt.Sprintf("http://%s%s", cfg.DRCfg.PDAddr, PDAPI_STORE))
-	if err != nil {
-		log.Error(fmt.Sprintf("Http GET request %s failed. Error:%v", fmt.Sprintf("http://%s%s", cfg.DRCfg.PDAddr, PDAPI_STORE), err))
-		os.Exit(1)
-	}
-	defer storeResp.Body.Close()
-	storeBody, err := io.ReadAll(storeResp.Body)
-	if err != nil {
-		log.Error(fmt.Sprintf("io.ReadAll error:%v", err))
-		os.Exit(1)
-	}
 	storeInfo := pkg.StoresInfo{}
-	// check response status code
-	if storeResp.StatusCode == http.StatusOK {
-		err = json.Unmarshal([]byte(string(storeBody)), &storeInfo)
-		if err != nil {
-			log.Error(fmt.Sprintf("json unmarshal failed. Error :%v", err))
-			os.Exit(1)
-		}
-		log.Debug(fmt.Sprintf("Get stores info:%v", storeInfo))
-		//log.Debug(fmt.Sprintf("Get %d stores info", storeInfo.Count))
-	} else {
-		log.Error(fmt.Sprintf("Http get response code get %d , not %d", storeResp.StatusCode, http.StatusOK))
-		os.Exit(1)
+	if err := pdGetJSON(pdAddr, PDAPI_STORE, &storeInfo); err != nil {
+		return fmt.Errorf("read PD stores: %w", err)
 	}
+	log.Debugf("Get stores info:%v", storeInfo)
 	storeRows := buildStoreRows(storeInfo.Stores, locationLabels, rulesInfo)
 
 	drInfoTable.AppendRows(storeRows)
@@ -198,139 +150,181 @@ func executeDRCheck(cfg config.DRCheckConfig) {
 	labelKey := cfgInfo.ReplicationMode.DRAutoSync.LabelKey
 	primary := cfgInfo.ReplicationMode.DRAutoSync.Primary
 	waitStoreTimeout := cfgInfo.ReplicationMode.DRAutoSync.WaitStoreTimeout
-	println(drInfoTable.Render())
+	// Render to stdout: the builtin println writes to stderr, which made the
+	// report disappear from any log or pipeline that only captured stdout.
+	fmt.Println(drInfoTable.Render())
 	fmt.Printf("TiDB Cluster replication mode is [%s]\n", replicationMode)
 
-	drstate := getDRState(cfg.DRCfg.PDAddr)
+	drstate, err := getDRState(pdAddr)
+	if err != nil {
+		warnf("cannot read replication status: %v", err)
+	}
 	fmt.Printf("DR_AUTO_SYNC State is [%s]\n", drstate)
 
 	if replicationMode == "dr-auto-sync" {
-		//fmt.Printf("label-key: %s \tprimary: %s \nwait-store-timeout:%v \n", labelKey, primary, waitStoreTimeout)
 		fmt.Printf("Primary label is [%s = %s]\n", labelKey, primary)
+	} else {
+		fmt.Printf("NOTE: replication mode is [%s], not [dr-auto-sync], so the "+
+			"dr-auto-sync settings reported below are not in use.\n", replicationMode)
 	}
-	// pdLeader := getPDLeader(cfg.DRCfg.PDAddr)
-	// fmt.Println(fmt.Sprintf("PD leader address is %s", pdLeader))
 
-	members := getPDMembers(cfg.DRCfg.PDAddr)
+	members, err := getPDMembers(pdAddr)
+	if err != nil {
+		warnf("cannot read PD members: %v", err)
+	}
 	fmt.Printf("PD member info :\n%s\n", strings.Join(members, "\n"))
 
 	fmt.Printf("Configs info:\nwait-store-timeout = %v\n", waitStoreTimeout)
 
+	return nil
 }
 
-func getDRState(pdaddr string) string {
-	// get DR state
-	statusResp, err := http.Get(fmt.Sprintf("http://%s%s", pdaddr, PDAPI_DRSTATUS))
+// pdHTTPTimeout bounds every PD API call. The previous code used http.Get, which
+// has no timeout at all, so a PD that accepts the connection but never answers
+// hung the whole check forever.
+const pdHTTPTimeout = 10 * time.Second
+
+var pdHTTPClient = &http.Client{Timeout: pdHTTPTimeout}
+
+// errPlacementDisabled is what PD answers when enable-placement-rules is false:
+// GET /config/rules returns HTTP 412 with "placement rules feature is disabled".
+// The Role column cannot be derived then, but the rest of the report is valid.
+var errPlacementDisabled = errors.New("placement rules feature is disabled")
+
+// pdStatusError is a PD API answer whose status code the caller did not expect.
+// The body is kept because PD puts the actual reason in it.
+type pdStatusError struct {
+	Path   string
+	Code   int
+	Reason string
+}
+
+func (e *pdStatusError) Error() string {
+	msg := fmt.Sprintf("GET %s returned HTTP %d", e.Path, e.Code)
+	if e.Reason != "" {
+		msg += " (" + e.Reason + ")"
+	}
+	return msg
+}
+
+// warnf reports a non fatal problem on stderr as well as in the log file: the
+// log file is usually not being watched when the tool runs interactively, and
+// the log location depends on the config, so stderr is the only place a user
+// reliably sees a degraded result.
+func warnf(format string, a ...any) {
+	msg := fmt.Sprintf(format, a...)
+	log.Warn(msg)
+	fmt.Fprintln(os.Stderr, "WARNING: "+msg)
+}
+
+// pdGet issues a GET against the PD HTTP API. A non-200 status is not an error
+// here: the body is returned so the caller can decide what the status means.
+func pdGet(pdAddr, path string) (body []byte, status int, err error) {
+	url := "http://" + pdAddr + path
+	resp, err := pdHTTPClient.Get(url)
 	if err != nil {
-		log.Error(fmt.Sprintf("Http GET request %s failed. Error:%v", fmt.Sprintf("http://%s%s", pdaddr, PDAPI_CONFIG), err))
+		return nil, 0, fmt.Errorf("GET %s failed: %w", url, err)
+	}
+	defer resp.Body.Close()
+	body, err = io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, resp.StatusCode, fmt.Errorf("read %s response failed: %w", url, err)
+	}
+	return body, resp.StatusCode, nil
+}
+
+// pdGetJSON GETs path and decodes a 200 answer into out.
+func pdGetJSON(pdAddr, path string, out any) error {
+	body, status, err := pdGet(pdAddr, path)
+	if err != nil {
+		return err
+	}
+	if status != http.StatusOK {
+		return &pdStatusError{Path: path, Code: status, Reason: pdReason(body)}
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("decode %s response failed: %w", path, err)
+	}
+	return nil
+}
+
+// pdReason turns a PD error body into one readable line. PD answers errors with
+// either a bare JSON string ("placement rules feature is disabled") or an
+// object, so the raw body is kept as the fallback.
+func pdReason(body []byte) string {
+	text := strings.TrimSpace(string(body))
+	if text == "" {
 		return ""
 	}
-	defer statusResp.Body.Close()
-	statusBody, err := io.ReadAll(statusResp.Body)
-	if err != nil {
-		log.Error(fmt.Sprintf("io.ReadAll error:%v", err))
-		return ""
+	var quoted string
+	if err := json.Unmarshal([]byte(text), &quoted); err == nil {
+		text = quoted
 	}
+	text = strings.TrimSpace(text)
+	if idx := strings.IndexAny(text, "\r\n"); idx >= 0 {
+		text = text[:idx]
+	}
+	if len(text) > 200 {
+		text = text[:200] + "..."
+	}
+	return text
+}
+
+// fetchPlacementRules reads the placement rules that carry the dr-auto-sync
+// primary / DR roles. errPlacementDisabled is returned verbatim so the caller can
+// tell "feature switched off" apart from "could not reach it".
+func fetchPlacementRules(pdAddr string) ([]pkg.Rule, error) {
+	var rules []pkg.Rule
+	if err := pdGetJSON(pdAddr, PDAPI_PLACEMENTRULES, &rules); err != nil {
+		var statusErr *pdStatusError
+		if errors.As(err, &statusErr) && statusErr.Code == http.StatusPreconditionFailed {
+			return nil, errPlacementDisabled
+		}
+		return nil, err
+	}
+	return rules, nil
+}
+
+// getDRState returns the dr-auto-sync runtime state (sync, sync-recover, async).
+func getDRState(pdaddr string) (string, error) {
 	statusInfo := pkg.HTTPReplicationStatus{}
-	if statusResp.StatusCode == http.StatusOK {
-		err = json.Unmarshal([]byte(string(statusBody)), &statusInfo)
-		if err != nil {
-			log.Error(fmt.Sprintf("json unmarshal failed. Error :%v", err))
-			return ""
-		}
-		log.Debug(fmt.Sprintf("Get status:%v", statusInfo))
-		return statusInfo.DrAutoSync.State
-		//fmt.Printf("DR_AUTO_SYNC State is [%s]\n", statusInfo.DrAutoSync.State)
-		//log.Debug(fmt.Sprintf("Get location labels:%s", strings.Join(cfgInfo.Replication.LocationLabels, ",")))
-	} else {
-		log.Error(fmt.Sprintf("Http get response code get %d , not %d", statusResp.StatusCode, http.StatusOK))
-		return ""
+	if err := pdGetJSON(pdaddr, PDAPI_DRSTATUS, &statusInfo); err != nil {
+		return "", err
 	}
+	log.Debugf("Get status:%v", statusInfo)
+	return statusInfo.DrAutoSync.State, nil
 }
 
-// func getPDLeader(pdaddr string) string {
-// 	var pdleader string
-// 	// get leader info
-// 	leaderResp, err := http.Get(fmt.Sprintf("http://%s%s", pdaddr, PDAPI_PDLEADER))
-// 	if err != nil {
-// 		log.Error(fmt.Sprintf("Http GET request %s failed. Error:%v", fmt.Sprintf("http://%s%s", pdaddr, PDAPI_PDLEADER), err))
-// 		return ""
-// 	}
-// 	defer leaderResp.Body.Close()
-// 	storeBody, err := io.ReadAll(leaderResp.Body)
-// 	if err != nil {
-// 		log.Error(fmt.Sprintf("io.ReadAll error:%v", err))
-// 		return ""
-// 	}
-// 	leaderInfo := pkg.Member{}
-// 	// check response status code
-// 	if leaderResp.StatusCode == http.StatusOK {
-// 		err = json.Unmarshal([]byte(string(storeBody)), &leaderInfo)
-// 		if err != nil {
-// 			log.Error(fmt.Sprintf("json unmarshal failed. Error :%v", err))
-// 			return ""
-// 		}
-// 		log.Debug(fmt.Sprintf("Get pd leader info:%v", leaderInfo))
-// 		//log.Debug(fmt.Sprintf("pd leader %s ", leaderInfo.ClientUrls))
-// 		pdleader = leaderInfo.ClientUrls[0]
-// 	} else {
-// 		log.Error(fmt.Sprintf("Http get response code get %d , not %d", leaderResp.StatusCode, http.StatusOK))
-// 		return ""
-// 	}
-// 	return pdleader
-// }
-
-func getPDMembers(pdaddr string) []string {
-	var pdleader string
-	var memberUrls []string
-	// get members info
-	membersResp, err := http.Get(fmt.Sprintf("http://%s%s", pdaddr, PDAPI_PDMEMBERS))
-	if err != nil {
-		log.Error(fmt.Sprintf("Http GET request %s failed. Error:%v", fmt.Sprintf("http://%s%s", pdaddr, PDAPI_PDLEADER), err))
-		return memberUrls
-	}
-	defer membersResp.Body.Close()
-	membersBody, err := io.ReadAll(membersResp.Body)
-	if err != nil {
-		log.Error(fmt.Sprintf("io.ReadAll error:%v", err))
-		return memberUrls
-	}
+// getPDMembers lists the PD members, marking the current leader. A PD cluster in
+// the middle of an election reports no leader, and client-urls can be empty for a
+// member that has not started serving yet; neither should crash the check.
+func getPDMembers(pdaddr string) ([]string, error) {
 	membersInfo := pkg.GetMembersResponse{}
-	// check response status code
-	if membersResp.StatusCode == http.StatusOK {
+	if err := pdGetJSON(pdaddr, PDAPI_PDMEMBERS, &membersInfo); err != nil {
+		return nil, err
+	}
+	log.Debugf("Get pd members info:%v", membersInfo)
 
-		err = json.Unmarshal([]byte(string(membersBody)), &membersInfo)
-		if err != nil {
-			log.Error(fmt.Sprintf("json unmarshal failed. Error :%v", err))
-			// return ""
+	var pdleader string
+	if membersInfo.Leader != nil && len(membersInfo.Leader.ClientUrls) > 0 {
+		pdleader = membersInfo.Leader.ClientUrls[0]
+	}
+	var memberUrls []string
+	for _, m := range membersInfo.Members {
+		if m == nil || len(m.ClientUrls) == 0 {
+			log.Warn("Skip pd member without client-urls")
+			continue
 		}
-		log.Debug(fmt.Sprintf("Get pd members info:%v", membersInfo))
-		// A PD cluster in the middle of an election reports no leader, and
-		// client-urls can be empty for a member that has not started serving
-		// yet. Neither should crash the check.
-		if membersInfo.Leader != nil && len(membersInfo.Leader.ClientUrls) > 0 {
-			pdleader = membersInfo.Leader.ClientUrls[0]
+		url := m.ClientUrls[0]
+		memurl := fmt.Sprintf("%s(priority:%3d)", url, m.LeaderPriority)
+		if strings.EqualFold(url, pdleader) {
+			memurl += " | Leader"
 		}
-		for _, m := range membersInfo.Members {
-			if m == nil || len(m.ClientUrls) == 0 {
-				log.Warn("Skip pd member without client-urls")
-				continue
-			}
-			url := m.ClientUrls[0]
-			leader_priority := m.LeaderPriority
-			memurl := fmt.Sprintf("%s(priority:%3d)", url, leader_priority)
-			if strings.EqualFold(url, pdleader) {
-				memurl = memurl + " | Leader"
-			}
-			memberUrls = append(memberUrls, memurl)
-		}
-
-	} else {
-		log.Error(fmt.Sprintf("Http get response code get %d , not %d", membersResp.StatusCode, http.StatusOK))
+		memberUrls = append(memberUrls, memurl)
 	}
 
 	sort.Strings(memberUrls)
-	return memberUrls
+	return memberUrls, nil
 }
 
 // storeLabelMap expands a store's labels into a lookup map. Every configured
